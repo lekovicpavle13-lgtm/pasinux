@@ -2,7 +2,7 @@ name: Hosted hardening regression
 
 on:
   push:
-    branches: [main, fix/verify-merged-hardening]
+    branches: [main, fix/verify-merged-hardening, feature/process-lifecycle]
   pull_request:
     branches: [main]
   workflow_dispatch:

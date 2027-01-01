@@ -251,24 +251,29 @@ static int ring3_demo(void) {
         return -1;
     }
     uint32_t *pd = paging_create_pd();
-    uint32_t code = pmm_alloc_frame(), stack = pmm_alloc_frame();
-    if (!pd || !code || !stack) return -1;
-    unsigned char *code_ptr = paging_virt_addr(code);
-    unsigned char *stack_ptr = paging_virt_addr(stack);
-    for (size_t i = 0; i < PAGING_PAGE_SIZE; ++i) {
-        code_ptr[i] = i < code_size ? user_start[i] : 0u;
-        stack_ptr[i] = 0u;
-    }
-    if (paging_map_page(pd, code_va, code, PAGING_FLAG_USER) != 0 ||
-        paging_map_page(pd, stack_va, stack, PAGING_FLAG_USER | PAGING_FLAG_WRITABLE) != 0)
+    if (!pd) return -1;
+    unsigned char *code_ptr = paging_alloc_user_page(pd, code_va, 0u);
+    if (!code_ptr || !paging_alloc_user_page(pd, stack_va, PAGING_FLAG_WRITABLE)) {
+        paging_destroy_pd(pd);
         return -1;
-
-    uint32_t *kernel_stack = kmalloc(PAGING_PAGE_SIZE);
-    if (!kernel_stack) return -1;
+    }
+    const uint32_t mapped = pmm_bytes_used();
+    if (paging_alloc_user_page(pd, code_va, 0u) || pmm_bytes_used() != mapped) {
+        paging_destroy_pd(pd);
+        return -1;
+    }
+    for (size_t i = 0; i < code_size; ++i) code_ptr[i] = user_start[i];
+    uint32_t stack_phys = pmm_alloc_frame();
+    if (!stack_phys) {
+        paging_destroy_pd(pd);
+        return -1;
+    }
+    uint32_t *kernel_stack = paging_virt_addr(stack_phys);
     tss_set_kernel_stack((uint32_t)(uintptr_t)kernel_stack + PAGING_PAGE_SIZE);
     sched_fs_preempt_enable(0);
     __asm__ volatile ("mov %0, %%cr3" : : "r"(paging_phys_addr(pd)) : "memory");
-    int valid = paging_validate_user_range(code_va, 1u, 0) == 0 &&
+    int valid = paging_destroy_pd(pd) != 0 &&
+                paging_validate_user_range(code_va, 1u, 0) == 0 &&
                 paging_validate_user_range(code_va, 1u, 1) != 0 &&
                 paging_validate_user_range(stack_va, PAGING_PAGE_SIZE, 1) == 0 &&
                 paging_validate_user_range(0u, 1u, 0) != 0 &&
@@ -280,9 +285,34 @@ static int ring3_demo(void) {
                      (void *)(uintptr_t)(stack_va + PAGING_PAGE_SIZE));
     }
     sched_fs_restore_kernel_cr3();
+    tss_set_kernel_stack(0u);
+    if (paging_destroy_pd(pd) != 0) valid = 0;
+    if (pmm_free_frames(stack_phys, 1u) != 0) valid = 0;
     sched_fs_preempt_enable(1);
-    kfree(kernel_stack);
     return valid ? 0 : -1;
+}
+
+/* Exercise repeated execution and resource rollback after partial loading. */
+static int process_lifecycle_test(void)
+{
+    if (!g_fs || pmm_bytes_used() != 0u) return -1;
+    for (unsigned i = 0; i < 8u; ++i) {
+        if (user_prog_exec(g_fs, "SMOKE.BIN") != 0 || pmm_bytes_used() != 0u)
+            return -1;
+    }
+    /* Leave five frames: enough to create a directory and load text/data,
+     * but not enough for the stack. Verify rollback with a partially built PD. */
+    const size_t reserved = (PMM_LIMIT - PMM_BASE) / PMM_FRAME_SIZE - 5u;
+    uint32_t holding = pmm_alloc_frames(reserved);
+    if (!holding) return -1;
+    const uint32_t before = pmm_bytes_used();
+    int rc = user_prog_exec(g_fs, "SMOKE.BIN");
+    int rolled_back = pmm_bytes_used() == before;
+    int freed = pmm_free_frames(holding, reserved);
+    if (rc == 0 || !rolled_back || freed != 0 || pmm_bytes_used() != 0u)
+        return -1;
+    serial_puts("[PROC] repeated ELF execution and allocation rollback: OK\n");
+    return 0;
 }
 
 static void freestanding_demo(void) {
@@ -314,8 +344,8 @@ void kmain(void) {
         serial_puts("[SYS] ring-3 selftest: OK\n");
         vga_write(2, 0, "Ring-3 test: OK");
     }
-    if (!g_fs || user_prog_exec(g_fs, "SMOKE.BIN") != 0) {
-        serial_puts("[ELF] smoke launch: FAILED\n");
+    if (process_lifecycle_test() != 0) {
+        serial_puts("[PROC] lifecycle selftest: FAILED\n");
     }
     freestanding_demo();
 

@@ -1,5 +1,5 @@
 #include "paging.h"
-#include "mm_fs.h"
+#include "pmm.h"
 #include "serial.h"
 
 #include <stddef.h>
@@ -105,29 +105,9 @@ void paging_init_higher_half(void)
 
 uint32_t *paging_create_pd(void)
 {
-    /*
-     * Allocate enough space for alignment because kmalloc() does not
-     * guarantee a 4 KiB-aligned result.
-     */
-    void *raw =
-        kmalloc(PAGING_PAGE_SIZE * 2u);
-
-    if (!raw) {
-        serial_puts(
-            "[PAGING] kmalloc failed for process PD\n"
-        );
-        return NULL;
-    }
-
-    uintptr_t raw_addr =
-        (uintptr_t)raw;
-
-    uintptr_t aligned =
-        (raw_addr + PAGING_PAGE_SIZE - 1u) &
-        ~(uintptr_t)(PAGING_PAGE_SIZE - 1u);
-
-    uint32_t *pd =
-        (uint32_t *)aligned;
+    uint32_t phys = pmm_alloc_frame();
+    if (!phys) return NULL;
+    uint32_t *pd = paging_virt_addr(phys);
 
     for (uint32_t i = 0u;
          i < PAGING_PDE_COUNT;
@@ -149,12 +129,13 @@ uint32_t *paging_create_pd(void)
     return pd;
 }
 
-int paging_map_page(uint32_t *pd,
+static int paging_map_page(uint32_t *pd,
                     uint32_t vaddr,
                     uint32_t phys,
                     uint32_t flags)
 {
-    if (!pd) {
+    if (!pd || pd == page_directory || vaddr < PAGING_USER_VADDR_MIN ||
+        vaddr >= PAGING_USER_VADDR_MAX || !(flags & PAGING_FLAG_USER)) {
         return -1;
     }
 
@@ -188,31 +169,15 @@ int paging_map_page(uint32_t *pd,
     }
 
     if (!(pde & PAGING_FLAG_PRESENT)) {
-        void *raw =
-            kmalloc(PAGING_PAGE_SIZE * 2u);
-
-        if (!raw) {
-            return -1;
-        }
-
-        uintptr_t raw_addr =
-            (uintptr_t)raw;
-
-        uintptr_t aligned =
-            (raw_addr + PAGING_PAGE_SIZE - 1u) &
-            ~(uintptr_t)(PAGING_PAGE_SIZE - 1u);
-
-        uint32_t *pt =
-            (uint32_t *)aligned;
+        uint32_t pt_phys = pmm_alloc_frame();
+        if (!pt_phys) return -1;
+        uint32_t *pt = paging_virt_addr(pt_phys);
 
         for (uint32_t i = 0u;
              i < PAGING_PTE_COUNT;
              ++i) {
             pt[i] = 0u;
         }
-
-        uint32_t pt_phys =
-            paging_phys_addr(pt);
 
         pd[pde_idx] =
             pt_phys |
@@ -247,6 +212,8 @@ int paging_map_page(uint32_t *pd,
     uint32_t *pt =
         (uint32_t *)paging_virt_addr(pt_phys);
 
+    if (pt[pte_idx] & PAGING_FLAG_PRESENT) return -1;
+
     pt[pte_idx] =
         (phys & 0xFFFFF000u) |
         flags |
@@ -260,6 +227,46 @@ int paging_map_page(uint32_t *pd,
     );
 
     return 0;
+}
+
+/* A private user mapping owns its newly allocated frame. */
+void *paging_alloc_user_page(uint32_t *pd, uint32_t vaddr, uint32_t flags)
+{
+    uint32_t phys = pmm_alloc_frame();
+    if (!phys) return NULL;
+    uint8_t *page = paging_virt_addr(phys);
+    for (size_t i = 0; i < PAGING_PAGE_SIZE; ++i) page[i] = 0u;
+    if (paging_map_page(pd, vaddr, phys, flags | PAGING_FLAG_USER) != 0) {
+        pmm_free_frames(phys, 1u);
+        return NULL;
+    }
+    return page;
+}
+
+/* Release private user pages, tables and directory only after switching
+ * away from the process CR3. Higher-half entries are shared and untouched. */
+int paging_destroy_pd(uint32_t *pd)
+{
+    if (!pd || pd == page_directory || paging_phys_addr(pd) == paging_current_cr3())
+        return -1;
+    int result = 0;
+    for (size_t i = 0; i < PAGING_PDE_HIGHER; ++i) {
+        uint32_t pde = pd[i];
+        if (!(pde & PAGING_FLAG_PRESENT)) continue;
+        if ((pde & PAGING_FLAG_PS) || !(pde & PAGING_FLAG_USER)) return -1;
+        uint32_t pt_phys = pde & 0xFFFFF000u;
+        uint32_t *pt = paging_virt_addr(pt_phys);
+        for (size_t j = 0; j < PAGING_PTE_COUNT; ++j) {
+            if (!(pt[j] & PAGING_FLAG_PRESENT)) continue;
+            uint32_t phys = pt[j] & 0xFFFFF000u;
+            if (pmm_free_frames(phys, 1u) != 0) result = -1;
+            pt[j] = 0u;
+        }
+        pd[i] = 0u;
+        if (pmm_free_frames(pt_phys, 1u) != 0) result = -1;
+    }
+    if (pmm_free_frames(paging_phys_addr(pd), 1u) != 0) result = -1;
+    return result;
 }
 
 int paging_validate_user_range(uint32_t vaddr,

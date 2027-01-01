@@ -1,31 +1,19 @@
-// Physical frame allocator -- see pmm.h for the region rationale.
-//
-// A pure bump allocator: frames are never individually reclaimed. User
-// programs in pasinux are short-lived foreground apps; their page
-// directories and frames stay parked until reboot.
-
+// Single-CPU physical frame allocator. See pmm.h for the memory region.
 #include "pmm.h"
 
-#include <stdint.h>
+#define FRAME_COUNT ((PMM_LIMIT - PMM_BASE) / PMM_FRAME_SIZE)
 
-static uint32_t g_next;
-static int g_ready;
+/* One byte per frame keeps the implementation simple (512 bytes total). */
+static uint8_t allocated[FRAME_COUNT];
+static size_t used;
+static int ready;
 
 void pmm_init(void)
 {
-    /*
-     * Initialization is intentionally one-shot.
-     *
-     * Resetting g_next after frames have already been allocated would
-     * cause subsequent allocations to reuse physical frames belonging
-     * to existing address spaces.
-     */
-    if (g_ready) {
-        return;
-    }
-
-    g_next = PMM_BASE;
-    g_ready = 1;
+    if (ready) return;
+    for (size_t i = 0; i < FRAME_COUNT; ++i) allocated[i] = 0u;
+    used = 0u;
+    ready = 1;
 }
 
 uint32_t pmm_alloc_frame(void)
@@ -35,54 +23,43 @@ uint32_t pmm_alloc_frame(void)
 
 uint32_t pmm_alloc_frames(size_t count)
 {
-    if (!g_ready || count == 0u) {
-        return 0u;
+    if (!ready || count == 0u || count > FRAME_COUNT - used) return 0u;
+
+    size_t run = 0u;
+    for (size_t i = 0u; i < FRAME_COUNT; ++i) {
+        run = allocated[i] ? 0u : run + 1u;
+        if (run == count) {
+            const size_t first = i + 1u - count;
+            for (size_t j = first; j <= i; ++j) allocated[j] = 1u;
+            used += count;
+            return PMM_BASE + (uint32_t)first * PMM_FRAME_SIZE;
+        }
     }
+    return 0u; /* No contiguous run of the requested length. */
+}
 
-    /*
-     * Prevent size_t -> uint32_t truncation from producing an incorrect
-     * allocation size on platforms where size_t is wider than 32 bits.
-     */
-    if (count > (size_t)0xFFFFFFFFu / PMM_FRAME_SIZE) {
-        return 0u;
+int pmm_free_frames(uint32_t phys, size_t count)
+{
+    if (!ready || !count || phys < PMM_BASE || phys >= PMM_LIMIT ||
+        (phys & (PMM_FRAME_SIZE - 1u))) return -1;
+    const size_t first = (phys - PMM_BASE) / PMM_FRAME_SIZE;
+    if (count > FRAME_COUNT - first) return -1;
+
+    /* Validate the whole range before releasing any frames. */
+    for (size_t i = first; i < first + count; ++i) {
+        if (!allocated[i]) return -1;
     }
-
-    const uint32_t bytes =
-        (uint32_t)count * PMM_FRAME_SIZE;
-
-    /*
-     * PMM_LIMIT is exclusive. This subtraction is safe because the
-     * allocator invariant keeps g_next inside [PMM_BASE, PMM_LIMIT].
-     */
-    if (g_next < PMM_BASE || g_next > PMM_LIMIT) {
-        return 0u;
-    }
-
-    if (bytes > PMM_LIMIT - g_next) {
-        return 0u;
-    }
-
-    const uint32_t addr = g_next;
-
-    g_next += bytes;
-
-    return addr;
+    for (size_t i = first; i < first + count; ++i) allocated[i] = 0u;
+    used -= count;
+    return 0;
 }
 
 uint32_t pmm_bytes_used(void)
 {
-    if (!g_ready || g_next < PMM_BASE) {
-        return 0u;
-    }
-
-    return g_next - PMM_BASE;
+    return ready ? (uint32_t)used * PMM_FRAME_SIZE : 0u;
 }
 
 uint32_t pmm_bytes_free(void)
 {
-    if (!g_ready || g_next > PMM_LIMIT) {
-        return 0u;
-    }
-
-    return PMM_LIMIT - g_next;
+    return ready ? PMM_LIMIT - PMM_BASE - pmm_bytes_used() : 0u;
 }

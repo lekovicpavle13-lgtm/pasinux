@@ -36,4 +36,4 @@ The QEMU timeout is intentional; the serial assertion in CI decides whether the 
 
 ## Boundaries
 
-The canonical build is `Kernel/`; older duplicate source trees are left untouched. PMM is still a bounded bump allocator with no frame reclamation, and x86 paging here has no NX support. The boot test does not verify physical hardware, the optional HTTP package fixture, comprehensive network parsing, or all ELF malformed-input cases. This is focused integration work, not a claim that the hobby OS is production-secure.
+The canonical build is `Kernel/`; older duplicate source trees are left untouched. The follow-up process-lifecycle feature adds frame reclamation; see [process lifecycle](PROCESS_LIFECYCLE.md). The physical pool is still bounded to 2 MiB and x86 paging here has no NX support. The boot test does not verify physical hardware, the optional HTTP package fixture, comprehensive network parsing, or all ELF malformed-input cases. This is focused integration work, not a claim that the hobby OS is production-secure.

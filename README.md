@@ -414,7 +414,7 @@ Workflows run on pushes and PRs to `main` (and pushes to the hardening follow-up
 - **Freestanding image:** installs NASM, QEMU, the MinGW i686 COFF toolchain and the ELF32 compiler; builds a fresh disk and requires FAT12 read/write, PIT, ring-3 mapping, ELF32 syscall and TUI self-test markers. The boot fixture disables networking to avoid depending on an external package-server fixture.
 - **Hosted hardening regression:** AddressSanitizer/UndefinedBehaviorSanitizer and a physical-frame allocator boundary regression.
 
-See [the follow-up verification notes](docs/HARDENING_FOLLOWUP.md) for the scope and commands. GitHub Actions is the source of truth for run results.
+See [the follow-up verification notes](docs/HARDENING_FOLLOWUP.md) and [process lifecycle](docs/PROCESS_LIFECYCLE.md) for the scope and commands. GitHub Actions is the source of truth for run results.
 
 ---
 

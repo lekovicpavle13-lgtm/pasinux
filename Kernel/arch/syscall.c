@@ -42,6 +42,17 @@ void syscall_set_fs(fat12_fs_t* fs)
     g_sys_fs = fs;
 }
 
+/* One foreground user process at a time. Release its file descriptors
+ * when it exits; console descriptors remain reserved. */
+void syscall_close_user_files(void)
+{
+    for (uint32_t fd = CONSOLE_WRITE_FD + 1u; fd < MAX_FDS; ++fd) {
+        g_fds[fd].used = 0;
+        g_fds[fd].fs = NULL;
+        g_fds[fd].pos = 0u;
+    }
+}
+
 static void console_putc(char c)
 {
     vga_putc(c);

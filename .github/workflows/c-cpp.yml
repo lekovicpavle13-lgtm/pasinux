@@ -2,7 +2,7 @@ name: C/C++ CI
 
 on:
   push:
-    branches: [main, fix/verify-merged-hardening]
+    branches: [main, fix/verify-merged-hardening, feature/process-lifecycle]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -60,9 +60,11 @@ jobs:
             '[SYS] ring-3 selftest: OK' \
             '[ELFTEST] ELF32 data, BSS and syscall validation OK' \
             '[ELF] user program exited' \
+            '[PROC] repeated ELF execution and allocation rollback: OK' \
             '[TUI] compositor selftest: OK'; do
             grep -Fq "$marker" boot.log || { echo "Missing: $marker"; exit 1; }
           done
+          test "$(grep -Fc '[ELFTEST] ELF32 data, BSS and syscall validation OK' boot.log)" -eq 8
           grep -Eq '\[PIT\] heartbeat=.*CHANGED' boot.log
           if grep -Eq '\[PANIC\]|FAILED|DATA MISMATCH' boot.log; then
             echo "Kernel failure marker found"
