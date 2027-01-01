@@ -60,7 +60,7 @@ And most recently — a real desktop:
 
 Both editions share the same design for memory management, scheduling, and IPC — the hosted version proves the logic out; the freestanding version runs it under real interrupts, real paging, real hardware I/O, and a real disk.
 
-> ⚠️ **On the freestanding toolchain:** `boot/entry.asm`, `arch/isr.asm`, and `user/user_start.asm` are assembled with `nasm -f win32` (COFF, underscore-prefixed symbols like `_kmain`). The C sources **must** be compiled with a matching 32-bit MinGW cross-compiler, not a plain Linux/ELF `gcc` — a stock Linux `gcc` compiles fine but fails at the *link* step with a wall of misleading "undefined reference" errors, because it silently produces ELF objects with unprefixed symbols instead. The `Makefile`'s `CC ?= gcc` doesn't yet enforce or even flag this (tracked in [Roadmap](#roadmap)/open issues) — if you hit this, install `gcc-mingw-w64-i686` and build with `make image CC=i686-w64-mingw32-gcc`.
+> ⚠️ **On the freestanding toolchain:** `boot/entry.asm`, `arch/isr.asm`, and `user/user_start.asm` are assembled with `nasm -f win32` (COFF, underscore-prefixed symbols like `_kmain`). The C sources **must** be compiled with a matching 32-bit MinGW cross-compiler, not a plain Linux/ELF `gcc` — a stock Linux `gcc` compiles fine but fails at the *link* step with a wall of misleading "undefined reference" errors, because it silently produces ELF objects with unprefixed symbols instead. On Linux, the Makefile defaults to the MinGW cross-compiler and linker for kernel objects while using native GCC for the hosted simulator and ELF32 user programs. Override them with `FREE_CC`, `FREE_LD` and `ELFCC` if needed.
 
 ---
 
@@ -138,7 +138,7 @@ An optional native Win32 window (`kernel_gui.exe`) wraps the hosted simulator so
 A real (no longer placeholder) legacy BIOS boot sector: sets up segments, prints a status message to VGA and serial, loads the kernel image from disk via `INT 0x13`, enables the A20 gate, installs a minimal 3-entry GDT, and switches to 32-bit protected mode before jumping into `entry.asm`.
 
 ### CI (`.github/workflows/`)
-Two real jobs — hosted build/smoke-test, and a freestanding image build + headless QEMU boot assertion. See [CI](#ci) below for current status.
+Hosted simulator, sanitizer/allocator regression, and freestanding disk image + QEMU boot checks. See [CI](#ci) below for current status.
 
 ---
 
@@ -243,7 +243,7 @@ pasinux/
 ### Prerequisites
 
 - **gcc** with C11 support, **make** — for the hosted simulator, GUI, and sanitizer builds
-- **nasm**, **python3**, **`qemu-system-i386`** — for the freestanding image + QEMU boot
+- **GNU Make 4.3+**, **nasm**, **python3**, **`qemu-system-i386`** — for the freestanding image + QEMU boot
 - **A 32-bit MinGW cross-compiler** (`i686-w64-mingw32-gcc`, e.g. from the `gcc-mingw-w64-i686` package on Debian/Ubuntu, or the MinGW toolchain already on PATH on Windows) — **required** for compiling the freestanding kernel's C sources so they match the PE/COFF format and underscore-prefixed symbols that `nasm -f win32` and `ld -m i386pe` expect. A plain Linux `gcc` will compile every file without error and then fail at the link step with misleading "undefined reference" errors.
 - A MinGW/Windows toolchain — for the Win32 GUI build (links `gdi32`, `user32`, `comctl32`, `comdlg32`)
 - **Oracle VirtualBox** (+ `VBoxManage`, bundled with it) — if you want to boot the freestanding kernel as a VM instead of under QEMU
@@ -273,7 +273,7 @@ make sanitize          # builds kernel_sim_san (ASan + UBSan)
 ### Build & boot the real freestanding kernel
 
 ```sh
-make image CC=i686-w64-mingw32-gcc   # kernel.pe -> kernel.bin -> pasinux.img (FAT12-formatted disk image)
+make image FREE_CC=i686-w64-mingw32-gcc FREE_LD=i686-w64-mingw32-ld ELFCC=gcc   # kernel.pe -> kernel.bin -> pasinux.img (FAT12-formatted disk image)
 make qemu                             # boots pasinux.img in QEMU: SDL display + serial on stdio
 ```
 
@@ -408,10 +408,13 @@ This is a meaningful step beyond QEMU: it's the first time pasinux has booted th
 
 ## CI
 
-`.github/workflows/c-cpp.yml` runs two jobs on every push/PR to `main`:
+Workflows run on pushes and PRs to `main` (and pushes to the hardening follow-up branch during review).
 
-- **`hosted`** — installs the toolchain, then runs `make` (`kernel_sim`) and `make run` (the smoke-test demo). This job passes.
-- **`freestanding-image`** — installs `nasm`, `qemu-system-x86`, and `gcc-multilib`, runs `make image`, boots the result headless under QEMU with a 20s timeout, and asserts the serial log shows FAT12 mounting, the write self-test passing, and the PIT heartbeat advancing, with no `[PANIC]`/`FAILED`/`DATA MISMATCH` markers. **This job currently fails**: it installs `gcc-multilib` but not a MinGW cross-compiler, so `make image` compiles with plain Linux `gcc` and fails at the link step with the ELF/COFF symbol mismatch described in [Getting started](#getting-started). Fix is to install `gcc-mingw-w64-i686` in that job and run `make image CC=i686-w64-mingw32-gcc` — tracked as an open issue.
+- **Hosted simulator:** clean native build and bounded smoke test.
+- **Freestanding image:** installs NASM, QEMU, the MinGW i686 COFF toolchain and the ELF32 compiler; builds a fresh disk and requires FAT12 read/write, PIT, ring-3 mapping, ELF32 syscall and TUI self-test markers. The boot fixture disables networking to avoid depending on an external package-server fixture.
+- **Hosted hardening regression:** AddressSanitizer/UndefinedBehaviorSanitizer and a physical-frame allocator boundary regression.
+
+See [the follow-up verification notes](docs/HARDENING_FOLLOWUP.md) for the scope and commands. GitHub Actions is the source of truth for run results.
 
 ---
 
@@ -440,7 +443,7 @@ This is a meaningful step beyond QEMU: it's the first time pasinux has booted th
 - [x] Restore the `Makefile` (was lost in the move from `pasinux/kernel/` to `Kernel/`)
 - [x] Fix `tcp_checksum()`'s packed-struct pointer cast (`-Werror=address-of-packed-member`) — now reads via `memcpy`
 - [x] Real CI workflow matching actual Makefile targets, with a headless-boot smoke test asserting FAT12/PIT/no-panic markers
-- [ ] Wire a MinGW cross-compiler into CI (`freestanding-image` job currently fails at the link step — see [CI](#ci))
+- [x] Configure a MinGW cross-compiler for the freestanding CI build (see [CI](#ci))
 - [ ] Reconcile the duplicate top-level `drivers/ata.*` with `Kernel/drivers/ata.*`
 - [ ] Per-process address-space isolation (`paging_create_pd()` exists but isn't wired into process creation — ring-3 code currently shares the kernel's page tables)
 - [ ] Priority actually respected by the freestanding scheduler (currently round-robin only; the priority argument is accepted and ignored)

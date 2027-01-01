@@ -363,22 +363,13 @@ static int elf_load_segment(uint32_t *pd,
     const uint32_t off_in_first =
         ph->p_vaddr & (PAGING_PAGE_SIZE - 1u);
 
-    /*
-     * Copy initialized data.
-     */
+    /* Clear all mapped bytes, including BSS and page padding, before
+     * copying file data. Physical memory is not guaranteed to be zero. */
+    elf_memset(dest, 0, pages * PAGING_PAGE_SIZE);
     if (ph->p_filesz != 0u) {
         elf_memcpy(dest + off_in_first,
                    file + ph->p_offset,
                    ph->p_filesz);
-    }
-
-    /*
-     * Zero the BSS/tail of the segment.
-     */
-    if (ph->p_memsz > ph->p_filesz) {
-        elf_memset(dest + off_in_first + ph->p_filesz,
-                   0,
-                   ph->p_memsz - ph->p_filesz);
     }
 
     return 0;
@@ -590,6 +581,8 @@ int user_prog_exec(fat12_fs_t *fs, const char *name)
         kfree(file);
         return -1;
     }
+
+    elf_memset(paging_virt_addr(sframes), 0, USER_STACK_PAGES * PAGING_PAGE_SIZE);
 
     for (uint32_t i = 0u; i < USER_STACK_PAGES; ++i) {
         const uint32_t vaddr =

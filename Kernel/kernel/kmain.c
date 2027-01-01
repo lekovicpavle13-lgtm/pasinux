@@ -1,6 +1,7 @@
 #include "ata.h"
 #include "driver_fs.h"
 #include "fat12.h"
+#include "elf.h"
 #include "gdt.h"
 #include "http.h"
 #include "idt.h"
@@ -11,6 +12,7 @@
 #include "net_eth.h"
 #include "net_tcp.h"
 #include "paging.h"
+#include "pmm.h"
 #include "pci.h"
 #include "ps2mouse.h"
 #include "rtl8139.h"
@@ -28,7 +30,7 @@
 #include "io.h"
 
 extern void launch_ring3(void *entry, void *user_stack_top);
-extern char user_start[];
+extern const unsigned char user_start[], user_end[];
 
 /* Background process counters */
 static volatile uint32_t g_init_iters;
@@ -77,6 +79,7 @@ static void freestanding_subsystems_up(void) {
     paging_init_higher_half();
 
     init_memory();
+    pmm_init();
 
     gdt_install();
     serial_puts("[GDT] loaded 6 entries (kernel cs/ds + user cs/ds + TSS)\n");
@@ -239,25 +242,47 @@ static void freestanding_subsystems_up(void) {
     }
 }
 
-static void ring3_demo(void){
-
-    uint32_t *kernel_stack = (uint32_t*)kmalloc(4096u);
-    if (!kernel_stack) {
-        serial_puts("[SYS] ring3: kmalloc kernel stack failed\n");
-        return;
+/* Run a real user-mode smoke test without exposing the supervisor mapping. */
+static int ring3_demo(void) {
+    const uint32_t code_va = 0x00400000u;
+    const uint32_t stack_va = 0x00800000u;
+    const size_t code_size = (size_t)((uintptr_t)user_end - (uintptr_t)user_start);
+    if (code_size == 0u || code_size > PAGING_PAGE_SIZE) {
+        return -1;
     }
-    tss_set_kernel_stack((uint32_t)(uintptr_t)kernel_stack + 4096u);
-
-    /* Allocate a user-mode stack */
-    uint32_t *user_stack = (uint32_t*)kmalloc(4096u);
-    if (!user_stack) {
-        serial_puts("[SYS] ring3: kmalloc user stack failed\n");
-        kfree(kernel_stack);
-        return;
+    uint32_t *pd = paging_create_pd();
+    uint32_t code = pmm_alloc_frame(), stack = pmm_alloc_frame();
+    if (!pd || !code || !stack) return -1;
+    unsigned char *code_ptr = paging_virt_addr(code);
+    unsigned char *stack_ptr = paging_virt_addr(stack);
+    for (size_t i = 0; i < PAGING_PAGE_SIZE; ++i) {
+        code_ptr[i] = i < code_size ? user_start[i] : 0u;
+        stack_ptr[i] = 0u;
     }
+    if (paging_map_page(pd, code_va, code, PAGING_FLAG_USER) != 0 ||
+        paging_map_page(pd, stack_va, stack, PAGING_FLAG_USER | PAGING_FLAG_WRITABLE) != 0)
+        return -1;
 
-    serial_puts("[SYS] launching ring-3 test\n");
-    launch_ring3(user_start, (void*)((uint32_t)(uintptr_t)user_stack + 4096u));
+    uint32_t *kernel_stack = kmalloc(PAGING_PAGE_SIZE);
+    if (!kernel_stack) return -1;
+    tss_set_kernel_stack((uint32_t)(uintptr_t)kernel_stack + PAGING_PAGE_SIZE);
+    sched_fs_preempt_enable(0);
+    __asm__ volatile ("mov %0, %%cr3" : : "r"(paging_phys_addr(pd)) : "memory");
+    int valid = paging_validate_user_range(code_va, 1u, 0) == 0 &&
+                paging_validate_user_range(code_va, 1u, 1) != 0 &&
+                paging_validate_user_range(stack_va, PAGING_PAGE_SIZE, 1) == 0 &&
+                paging_validate_user_range(0u, 1u, 0) != 0 &&
+                paging_validate_user_range(PAGING_HIGHER_HALF_OFFSET, 1u, 0) != 0 &&
+                paging_validate_user_range(stack_va + PAGING_PAGE_SIZE - 1u, 2u, 1) != 0;
+    if (valid) {
+        serial_puts("[SYS] isolated ring-3 mappings OK\n");
+        launch_ring3((void *)(uintptr_t)code_va,
+                     (void *)(uintptr_t)(stack_va + PAGING_PAGE_SIZE));
+    }
+    sched_fs_restore_kernel_cr3();
+    sched_fs_preempt_enable(1);
+    kfree(kernel_stack);
+    return valid ? 0 : -1;
 }
 
 static void freestanding_demo(void) {
@@ -282,8 +307,16 @@ static void freestanding_demo(void) {
 
 void kmain(void) {
     freestanding_subsystems_up();
-    ring3_demo();
-    vga_write(2, 0, "Ring-3 test: OK             ");
+    if (ring3_demo() != 0) {
+        serial_puts("[SYS] ring-3 selftest: FAILED\n");
+        vga_write(2, 0, "Ring-3 test: FAILED");
+    } else {
+        serial_puts("[SYS] ring-3 selftest: OK\n");
+        vga_write(2, 0, "Ring-3 test: OK");
+    }
+    if (!g_fs || user_prog_exec(g_fs, "SMOKE.BIN") != 0) {
+        serial_puts("[ELF] smoke launch: FAILED\n");
+    }
     freestanding_demo();
 
     /* Busy-wait heartbeat: busy-loop to let time pass, check timer_ticks */

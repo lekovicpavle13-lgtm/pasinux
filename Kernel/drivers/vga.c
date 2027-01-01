@@ -1,7 +1,6 @@
 #include "vga.h"
 
 #include "io.h"
-#include <string.h>
 
 #define VGA_COLOR 0x0Fu
 
