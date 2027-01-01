@@ -1,6 +1,7 @@
 #include "ata.h"
 #include "driver_fs.h"
 #include "fat12.h"
+#include "elf.h"
 #include "gdt.h"
 #include "http.h"
 #include "idt.h"
@@ -11,6 +12,7 @@
 #include "net_eth.h"
 #include "net_tcp.h"
 #include "paging.h"
+#include "pmm.h"
 #include "pci.h"
 #include "ps2mouse.h"
 #include "rtl8139.h"
@@ -28,7 +30,7 @@
 #include "io.h"
 
 extern void launch_ring3(void *entry, void *user_stack_top);
-extern char user_start[];
+extern const unsigned char user_start[], user_end[];
 
 /* Background process counters */
 static volatile uint32_t g_init_iters;
@@ -77,6 +79,7 @@ static void freestanding_subsystems_up(void) {
     paging_init_higher_half();
 
     init_memory();
+    pmm_init();
 
     gdt_install();
     serial_puts("[GDT] loaded 6 entries (kernel cs/ds + user cs/ds + TSS)\n");
@@ -239,25 +242,77 @@ static void freestanding_subsystems_up(void) {
     }
 }
 
-static void ring3_demo(void){
-
-    uint32_t *kernel_stack = (uint32_t*)kmalloc(4096u);
-    if (!kernel_stack) {
-        serial_puts("[SYS] ring3: kmalloc kernel stack failed\n");
-        return;
+/* Run a real user-mode smoke test without exposing the supervisor mapping. */
+static int ring3_demo(void) {
+    const uint32_t code_va = 0x00400000u;
+    const uint32_t stack_va = 0x00800000u;
+    const size_t code_size = (size_t)((uintptr_t)user_end - (uintptr_t)user_start);
+    if (code_size == 0u || code_size > PAGING_PAGE_SIZE) {
+        return -1;
     }
-    tss_set_kernel_stack((uint32_t)(uintptr_t)kernel_stack + 4096u);
-
-    /* Allocate a user-mode stack */
-    uint32_t *user_stack = (uint32_t*)kmalloc(4096u);
-    if (!user_stack) {
-        serial_puts("[SYS] ring3: kmalloc user stack failed\n");
-        kfree(kernel_stack);
-        return;
+    uint32_t *pd = paging_create_pd();
+    if (!pd) return -1;
+    unsigned char *code_ptr = paging_alloc_user_page(pd, code_va, 0u);
+    if (!code_ptr || !paging_alloc_user_page(pd, stack_va, PAGING_FLAG_WRITABLE)) {
+        paging_destroy_pd(pd);
+        return -1;
     }
+    const uint32_t mapped = pmm_bytes_used();
+    if (paging_alloc_user_page(pd, code_va, 0u) || pmm_bytes_used() != mapped) {
+        paging_destroy_pd(pd);
+        return -1;
+    }
+    for (size_t i = 0; i < code_size; ++i) code_ptr[i] = user_start[i];
+    uint32_t stack_phys = pmm_alloc_frame();
+    if (!stack_phys) {
+        paging_destroy_pd(pd);
+        return -1;
+    }
+    uint32_t *kernel_stack = paging_virt_addr(stack_phys);
+    tss_set_kernel_stack((uint32_t)(uintptr_t)kernel_stack + PAGING_PAGE_SIZE);
+    sched_fs_preempt_enable(0);
+    __asm__ volatile ("mov %0, %%cr3" : : "r"(paging_phys_addr(pd)) : "memory");
+    int valid = paging_destroy_pd(pd) != 0 &&
+                paging_validate_user_range(code_va, 1u, 0) == 0 &&
+                paging_validate_user_range(code_va, 1u, 1) != 0 &&
+                paging_validate_user_range(stack_va, PAGING_PAGE_SIZE, 1) == 0 &&
+                paging_validate_user_range(0u, 1u, 0) != 0 &&
+                paging_validate_user_range(PAGING_HIGHER_HALF_OFFSET, 1u, 0) != 0 &&
+                paging_validate_user_range(stack_va + PAGING_PAGE_SIZE - 1u, 2u, 1) != 0;
+    if (valid) {
+        serial_puts("[SYS] isolated ring-3 mappings OK\n");
+        launch_ring3((void *)(uintptr_t)code_va,
+                     (void *)(uintptr_t)(stack_va + PAGING_PAGE_SIZE));
+    }
+    sched_fs_restore_kernel_cr3();
+    tss_set_kernel_stack(0u);
+    if (paging_destroy_pd(pd) != 0) valid = 0;
+    if (pmm_free_frames(stack_phys, 1u) != 0) valid = 0;
+    sched_fs_preempt_enable(1);
+    return valid ? 0 : -1;
+}
 
-    serial_puts("[SYS] launching ring-3 test\n");
-    launch_ring3(user_start, (void*)((uint32_t)(uintptr_t)user_stack + 4096u));
+/* Exercise repeated execution and resource rollback after partial loading. */
+static int process_lifecycle_test(void)
+{
+    if (!g_fs || pmm_bytes_used() != 0u) return -1;
+    for (unsigned i = 0; i < 8u; ++i) {
+        if (user_prog_exec(g_fs, "SMOKE.BIN") != 0 || pmm_bytes_used() != 0u)
+            return -1;
+    }
+    /* Leave five frames: enough to create a directory and load text/data,
+     * but not enough for the stack. Verify rollback with a partially built PD. */
+    const size_t reserved = (PMM_LIMIT - PMM_BASE) / PMM_FRAME_SIZE - 5u;
+    uint32_t holding = pmm_alloc_frames(reserved);
+    if (!holding) return -1;
+    const uint32_t before = pmm_bytes_used();
+    int rc = user_prog_exec(g_fs, "SMOKE.BIN");
+    int rolled_back = pmm_bytes_used() == before;
+    int freed = pmm_free_frames(holding, reserved);
+    if (rc == 0 || !rolled_back || freed != 0 || pmm_bytes_used() != 0u)
+        return -1;
+    serial_puts("[PROC] repeated ELF execution and allocation rollback: OK\n");
+    return 0;
 }
 
 static void freestanding_demo(void) {
@@ -282,8 +337,16 @@ static void freestanding_demo(void) {
 
 void kmain(void) {
     freestanding_subsystems_up();
-    ring3_demo();
-    vga_write(2, 0, "Ring-3 test: OK             ");
+    if (ring3_demo() != 0) {
+        serial_puts("[SYS] ring-3 selftest: FAILED\n");
+        vga_write(2, 0, "Ring-3 test: FAILED");
+    } else {
+        serial_puts("[SYS] ring-3 selftest: OK\n");
+        vga_write(2, 0, "Ring-3 test: OK");
+    }
+    if (process_lifecycle_test() != 0) {
+        serial_puts("[PROC] lifecycle selftest: FAILED\n");
+    }
     freestanding_demo();
 
     /* Busy-wait heartbeat: busy-loop to let time pass, check timer_ticks */

@@ -1,7 +1,8 @@
 #ifndef DRIVER_H
 #define DRIVER_H
 
-#include"io.h"
+#include <stddef.h>
+#include <stdint.h>
 
 #define DRIVER_TYPE_CHAR  0u
 #define DRIVER_TYPE_BLOCK 1u

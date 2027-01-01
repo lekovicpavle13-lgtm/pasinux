@@ -1,27 +1,39 @@
-name: Makefile CI
+name: Hosted hardening regression
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [main, fix/verify-merged-hardening, feature/process-lifecycle]
   pull_request:
-    branches: [ "main" ]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
-  build:
-
+  sanitizer:
     runs-on: ubuntu-latest
-
+    timeout-minutes: 5
     steps:
-    - uses: actions/checkout@v4
-
-    - name: configure
-      run: ./configure
-
-    - name: Install dependencies
-      run: make
-
-    - name: Run check
-      run: make check
-
-    - name: Run distcheck
-      run: make distcheck
+      - uses: actions/checkout@v4
+      - name: Build hosted simulator with ASan and UBSan
+        run: make -C Kernel clean && make -C Kernel -j2 sanitize
+      - name: Run sanitizer smoke test
+        env:
+          ASAN_OPTIONS: detect_leaks=1
+          UBSAN_OPTIONS: halt_on_error=1
+        run: |
+          timeout 15s Kernel/kernel_sim_san </dev/null > sanitizer.log 2>&1
+          cat sanitizer.log
+          grep -Fq '[KERNEL] shutdown complete' sanitizer.log
+      - name: Test physical-frame allocator boundaries and one-shot init
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -IKernel/mm tests/mm/test_pmm.c Kernel/mm/pmm.c -o /tmp/test_pmm
+          /tmp/test_pmm
+      - name: Upload sanitizer log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanitizer-log
+          path: sanitizer.log
+          if-no-files-found: warn

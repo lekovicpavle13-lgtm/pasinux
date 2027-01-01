@@ -19,6 +19,7 @@
 #include "sched_fs.h"
 #include "serial.h"
 #include "tss.h"
+#include "syscall.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -96,17 +97,6 @@ static void *elf_memcpy(void *dst, const void *src, size_t n)
 
     while (n--) {
         *d++ = *s++;
-    }
-
-    return dst;
-}
-
-static void *elf_memset(void *dst, int c, size_t n)
-{
-    unsigned char *d = (unsigned char *)dst;
-
-    while (n--) {
-        *d++ = (unsigned char)c;
     }
 
     return dst;
@@ -315,70 +305,23 @@ static int elf_load_segment(uint32_t *pd,
         return -1;
     }
 
-    const uint32_t pages =
-        (page_end - page_start) / PAGING_PAGE_SIZE;
-
-    if (pages == 0u) {
-        return -1;
-    }
-
-    const uint32_t frames = pmm_alloc_frames(pages);
-
-    if (frames == 0u) {
-        serial_puts("[ELF] out of physical frames\n");
-        return -1;
-    }
-
-    uint32_t paging_flags = PAGING_FLAG_USER;
-
-    /*
-     * Only PF_W grants user write access.
-     *
-     * PF_X is currently informational because the paging layer does not
-     * expose an NX bit.
-     */
-    if (ph->p_flags & PF_W) {
-        paging_flags |= PAGING_FLAG_WRITABLE;
-    }
-
-    for (uint32_t i = 0u; i < pages; ++i) {
-        const uint32_t vpage =
-            page_start + i * PAGING_PAGE_SIZE;
-
-        const uint32_t phys =
-            frames + i * PAGING_PAGE_SIZE;
-
-        if (paging_map_page(pd, vpage, phys, paging_flags) != 0) {
-            serial_puts("[ELF] paging_map_page failed\n");
+    /* Allocate each page independently: fragmented free memory remains usable. */
+    const uint32_t flags = (ph->p_flags & PF_W) ? PAGING_FLAG_WRITABLE : 0u;
+    const uint32_t file_end = ph->p_vaddr + ph->p_filesz;
+    for (uint32_t vpage = page_start; vpage < page_end; vpage += PAGING_PAGE_SIZE) {
+        uint8_t *dest = paging_alloc_user_page(pd, vpage, flags);
+        if (!dest) {
+            serial_puts("[ELF] out of physical frames or mapping error\n");
             return -1;
         }
-    }
-
-    /*
-     * Kernel-side alias of the allocated physical frames.
-     */
-    uint8_t *dest =
-        (uint8_t *)paging_virt_addr(frames);
-
-    const uint32_t off_in_first =
-        ph->p_vaddr & (PAGING_PAGE_SIZE - 1u);
-
-    /*
-     * Copy initialized data.
-     */
-    if (ph->p_filesz != 0u) {
-        elf_memcpy(dest + off_in_first,
-                   file + ph->p_offset,
-                   ph->p_filesz);
-    }
-
-    /*
-     * Zero the BSS/tail of the segment.
-     */
-    if (ph->p_memsz > ph->p_filesz) {
-        elf_memset(dest + off_in_first + ph->p_filesz,
-                   0,
-                   ph->p_memsz - ph->p_filesz);
+        const uint32_t start = vpage > ph->p_vaddr ? vpage : ph->p_vaddr;
+        const uint32_t end = vpage + PAGING_PAGE_SIZE < file_end ?
+            vpage + PAGING_PAGE_SIZE : file_end;
+        if (start < end) {
+            elf_memcpy(dest + (start - vpage),
+                       file + ph->p_offset + (start - ph->p_vaddr),
+                       end - start);
+        }
     }
 
     return 0;
@@ -389,13 +332,6 @@ int user_prog_exec(fat12_fs_t *fs, const char *name)
     if (!fs || !name) {
         return -1;
     }
-
-    /*
-     * PMM initialization must happen once during kernel startup.
-     * Do NOT call pmm_init() here: it resets the bump allocator and can
-     * cause a newly launched process to reuse frames belonging to an
-     * existing address space.
-     */
 
     file_info_t info;
 
@@ -561,65 +497,31 @@ int user_prog_exec(fat12_fs_t *fs, const char *name)
         return -1;
     }
 
-    /*
-     * Second pass: load PT_LOAD segments.
-     */
+    /* Every allocated mapping is owned by pd, including partial loads. */
     for (uint16_t i = 0u; i < eh->e_phnum; ++i) {
-        const elf32_phdr_t *ph =
-            elf_phdr(file, filesize, i);
-
-        if (!ph || ph->p_type != PT_LOAD) {
-            continue;
-        }
-
+        const elf32_phdr_t *ph = elf_phdr(file, filesize, i);
+        if (!ph || ph->p_type != PT_LOAD) continue;
         if (elf_load_segment(pd, file, filesize, ph) != 0) {
             serial_puts("[ELF] failed to load segment\n");
-            kfree(file);
-            return -1;
+            goto load_failed;
         }
-    }
-
-    /*
-     * User stack.
-     */
-    const uint32_t sframes =
-        pmm_alloc_frames(USER_STACK_PAGES);
-
-    if (sframes == 0u) {
-        serial_puts("[ELF] no frames for user stack\n");
-        kfree(file);
-        return -1;
     }
 
     for (uint32_t i = 0u; i < USER_STACK_PAGES; ++i) {
-        const uint32_t vaddr =
-            USER_STACK_BASE + i * PAGING_PAGE_SIZE;
-
-        const uint32_t phys =
-            sframes + i * PAGING_PAGE_SIZE;
-
-        if (paging_map_page(pd,
-                            vaddr,
-                            phys,
-                            PAGING_FLAG_WRITABLE |
-                            PAGING_FLAG_USER) != 0) {
-            serial_puts("[ELF] stack map failed\n");
-            kfree(file);
-            return -1;
+        if (!paging_alloc_user_page(pd, USER_STACK_BASE + i * PAGING_PAGE_SIZE,
+                                    PAGING_FLAG_WRITABLE)) {
+            serial_puts("[ELF] stack allocation failed\n");
+            goto load_failed;
         }
     }
 
-    /*
-     * Ring-0 trap stack used when the CPU enters the kernel from ring 3.
-     */
-    uint8_t *kstack =
-        (uint8_t *)kmalloc(4096u);
-
-    if (!kstack) {
-        serial_puts("[ELF] kmalloc kernel stack failed\n");
-        kfree(file);
-        return -1;
+    /* Ring-0 trap stack is a dedicated aligned physical frame. */
+    uint32_t stack_phys = pmm_alloc_frame();
+    if (!stack_phys) {
+        serial_puts("[ELF] kernel stack allocation failed\n");
+        goto load_failed;
     }
+    uint8_t *kstack = paging_virt_addr(stack_phys);
 
     tss_set_kernel_stack(
         (uint32_t)(uintptr_t)kstack + 4096u
@@ -657,11 +559,18 @@ int user_prog_exec(fat12_fs_t *fs, const char *name)
      */
     sched_fs_restore_kernel_cr3();
 
-    kfree(kstack);
+    syscall_close_user_files();
+    tss_set_kernel_stack(0u);
+    int result = paging_destroy_pd(pd);
+    if (pmm_free_frames(stack_phys, 1u) != 0) result = -1;
 
     sched_fs_preempt_enable(1);
-
     serial_puts("[ELF] user program exited\n");
+    return result;
 
-    return 0;
+load_failed:
+    kfree(file);
+    if (paging_destroy_pd(pd) != 0)
+        serial_puts("[ELF] address space cleanup FAILED\n");
+    return -1;
 }

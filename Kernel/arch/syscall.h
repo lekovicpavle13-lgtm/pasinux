@@ -22,6 +22,7 @@ extern volatile uint32_t g_syscall_did_exit;
 
 /* Bind the FAT12 volume used by the file syscalls (call after mount). */
 void syscall_set_fs(fat12_fs_t* fs);
+void syscall_close_user_files(void);
 
 uint32_t syscall_handler(uint32_t eax, uint32_t ebx, uint32_t ecx,
                          uint32_t edx, uint32_t esi);

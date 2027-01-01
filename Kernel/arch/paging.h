@@ -43,10 +43,12 @@ static inline void *paging_virt_addr(uint32_t phys)
 
 uint32_t *paging_create_pd(void);
 
-int paging_map_page(uint32_t *pd,
-                    uint32_t vaddr,
-                    uint32_t phys,
-                    uint32_t flags);
+/* Allocate, zero and map a privately owned user frame; return its
+ * kernel alias or NULL. Reject duplicate mappings. */
+void *paging_alloc_user_page(uint32_t *pd, uint32_t vaddr, uint32_t flags);
+
+/* Destroy an inactive process directory and all its owned user pages. */
+int paging_destroy_pd(uint32_t *pd);
 
 /*
  * Validate that a virtual range belongs to the current ring-3 address

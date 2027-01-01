@@ -1,6 +1,7 @@
 CC ?= gcc
 CFLAGS ?= -std=c11 -Wall -Wextra -Wpedantic -Werror -g
-CFLAGS += -Iboot -Iarch -Imm -Isched -Idrivers -Inet -Iipc -Ikernel -Iuser -Igui
+HOST_INCLUDES := -Iboot -Iarch -Imm -Isched -Idrivers -Inet -Iipc -Ikernel -Iuser -Igui
+CFLAGS += $(HOST_INCLUDES)
 LDFLAGS ?=
 TARGET := kernel_sim
 OBJS := kernel/kernel.o mm/mm.o sched/scheduler.o drivers/driver.o ipc/ipc.o
@@ -12,7 +13,7 @@ GUI_LDFLAGS := -mwindows $(LDFLAGS)
 GUI_LIBS := -lgdi32 -luser32 -lcomctl32 -lcomdlg32
 
 SAN_CFLAGS := -std=c11 -Wall -Wextra -Wpedantic -Werror -g \
-              -fsanitize=address,undefined -fno-omit-frame-pointer
+              -fsanitize=address,undefined -fno-omit-frame-pointer $(HOST_INCLUDES)
 SAN_LDFLAGS := -fsanitize=address,undefined
 SAN_TARGET := kernel_sim_san
 SAN_DIR := san
@@ -30,6 +31,13 @@ QEMU ?= $(or $(shell command -v qemu-system-i386 2>/dev/null), \
            qemu-system-i386)
 QEMU_NET ?= -nic user,model=rtl8139
 KERNEL_SECTORS := 100
+ifeq ($(OS),Windows_NT)
+FREE_CC ?= $(CC)
+FREE_LD ?= ld
+else
+FREE_CC ?= i686-w64-mingw32-gcc
+FREE_LD ?= i686-w64-mingw32-ld
+endif
 FREE_CFLAGS := -DFREESTANDING -m32 -std=c11 -ffreestanding -fno-pic -fno-pie \
                -fno-stack-protector -fno-asynchronous-unwind-tables \
                -Wall -Wextra -Wpedantic -Werror
@@ -49,9 +57,15 @@ IMAGE := pasinux.img
 # i686-ELF cross toolchain for user-mode programs (ELF32).
 # https://github.com/lordmilko/i686-elf-tools (Windows build)
 ELF_TOOLCHAIN ?= C:/Users/lekov/AppData/Local/bin/i686-elf-tools/bin
+ifeq ($(OS),Windows_NT)
 ELFCC ?= $(ELF_TOOLCHAIN)/i686-elf-gcc.exe
+else
+ELFCC ?= gcc
+endif
+USER_LDFLAGS ?= -no-pie -Wl,--build-id=none
 
 NOTEPAD_ELF := NOTEPAD.elf
+SMOKE_ELF := SMOKE.elf
 USER_CFLAGS := -m32 -ffreestanding -fno-pic -fno-pie -nostdlib \
                -fno-stack-protector -fno-asynchronous-unwind-tables \
                -O1 -Wall -Wextra -Werror
@@ -68,7 +82,9 @@ $(TARGET): $(OBJS)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # Freestanding objects use FREE_CFLAGS instead
-$(FREE_OBJS): CFLAGS = $(FREE_CFLAGS)
+FREE_C_OBJS := $(filter-out boot/entry.o arch/isr.o user/user_start.o,$(FREE_OBJS))
+$(FREE_C_OBJS): %.o: %.c
+	$(FREE_CC) $(FREE_CFLAGS) -c $< -o $@
 
 syntax:
 	$(CC) $(CFLAGS) -fsyntax-only kernel/kernel.c mm/mm.c sched/scheduler.c drivers/driver.c ipc/ipc.c
@@ -114,22 +130,24 @@ user/user_start.o: user/user_start.asm
 	$(NASM) -f win32 $< -o $@
 
 kernel.pe: $(FREE_OBJS) boot/linker.ld
-	ld -m i386pe -T boot/linker.ld --image-base 0x10000 \
+	$(FREE_LD) -m i386pe -T boot/linker.ld --image-base 0x10000 \
 		--section-alignment 16 --file-alignment 16 \
 		-e _start -o $@ $(FREE_OBJS)
 
-kernel.bin: kernel.pe boot/boot.bin boot/mkimage.py $(NOTEPAD_ELF)
+kernel.bin $(IMAGE) &: kernel.pe boot/boot.bin boot/mkimage.py $(NOTEPAD_ELF) $(SMOKE_ELF)
 	$(PYTHON) boot/mkimage.py --pe kernel.pe --boot boot/boot.bin \
 		--kernel-bin kernel.bin --image $(IMAGE) \
 		--kernel-sectors $(KERNEL_SECTORS) \
-		--program NOTEPAD.BIN $(NOTEPAD_ELF)
+		--program NOTEPAD.BIN $(NOTEPAD_ELF) --program SMOKE.BIN $(SMOKE_ELF)
 
 $(NOTEPAD_ELF): user/notepad.c user/user.ld
-	$(ELFCC) $(USER_CFLAGS) -T user/user.ld -o $@ user/notepad.c
+	$(ELFCC) $(USER_CFLAGS) $(USER_LDFLAGS) -T user/user.ld -o $@ user/notepad.c
+
+$(SMOKE_ELF): user/smoke.c user/user.ld
+	$(ELFCC) $(USER_CFLAGS) $(USER_LDFLAGS) -T user/user.ld -o $@ user/smoke.c
 
 notepad: $(NOTEPAD_ELF)
 
-$(IMAGE): kernel.bin
 
 image boot: $(IMAGE)
 
@@ -159,5 +177,5 @@ qemu-serial: $(IMAGE)
 		$(QEMU_NET) -display none -serial stdio -monitor none
 
 clean:
-	rm -f $(OBJS) $(TARGET) $(TARGET).exe $(GUI_OBJS) $(GUI_TARGET) $(GUI_TARGET).exe $(SAN_TARGET) $(SAN_TARGET).exe $(FREE_OBJS) kernel.pe kernel.bin $(IMAGE) $(NOTEPAD_ELF)
+	rm -f $(OBJS) $(TARGET) $(TARGET).exe $(GUI_OBJS) $(GUI_TARGET) $(GUI_TARGET).exe $(SAN_TARGET) $(SAN_TARGET).exe $(FREE_OBJS) boot/boot.bin kernel.pe kernel.bin $(IMAGE) $(NOTEPAD_ELF) $(SMOKE_ELF)
 	rm -rf $(SAN_DIR)

@@ -69,6 +69,7 @@ bits 32
 	ISR_STUB 47
 
 	isr_common:
+	    cld
 	    pusha
 	    push ds
 	    push es
@@ -108,6 +109,7 @@ bits 32
 	global _isr_syscall_stub
 	extern _syscall_handler
 	_isr_syscall_stub:
+	    cld
 	    pusha
 	    push ds
 	    push es
